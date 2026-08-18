@@ -1,0 +1,421 @@
+/**
+ * dsh-skills-hub — permanent host plugin.
+ *
+ * - Scans a configured folder recursively; EVERY .md file is a skill
+ *   (no SKILL.md / kebab-case / frontmatter naming rules).
+ * - Registers a `skills-hub` provider on ctx.skills that exposes EXACTLY the
+ *   skills the user selected in the composer picker (select-to-enable).
+ * - Persists { folder, selected } in ~/.dsh/skills-hub.json across restarts.
+ * - Serves JSON endpoints under /skills-hub for the web client:
+ *   GET  /skills-hub/state
+ *   POST /skills-hub/set-folder   { path }
+ *   POST /skills-hub/set-selected { names: string[] }
+ *   POST /skills-hub/reload
+ */
+import { readdir, readFile, stat, mkdir, writeFile } from 'node:fs/promises'
+import { join, resolve, dirname } from 'node:path'
+import { homedir } from 'node:os'
+
+const NAME = 'dsh-skills-hub'
+const DEFAULT_FOLDER = join(homedir(), '.dsh', 'skills')
+const CONFIG_PATH = join(homedir(), '.dsh', 'skills-hub.json')
+
+export const inject = ['skills', 'webServer']
+
+export function apply(ctx) {
+  // inject 硬依赖保证 apply 时这两个服务必已注册（修复启动并发竞态：
+  // 之前用 ctx.get() 判空，若本行先于服务挂载则静默空返回、贡献为零）
+  const skills = ctx.skills
+  const webServer = ctx.webServer
+
+  const config = { folder: DEFAULT_FOLDER, selected: [] }
+  const state = {
+    folderExists: false,
+    scanned: false,
+    scanning: false,
+    scanTime: null,
+    scanError: '',
+    skills: [],
+    otherSkills: [],
+  }
+  let generation = 0
+  let scanPromise = null
+  let invalidate = function () {}
+
+  async function loadConfig() {
+    try {
+      const parsed = JSON.parse(await readFile(CONFIG_PATH, 'utf8'))
+      if (typeof parsed.folder === 'string' && parsed.folder.trim() !== '') config.folder = parsed.folder.trim()
+      if (Array.isArray(parsed.selected)) config.selected = parsed.selected.filter((name) => typeof name === 'string')
+    } catch (_) {
+      // 首次运行或配置损坏：使用默认值
+    }
+  }
+  async function persistConfig() {
+    try {
+      await mkdir(dirname(CONFIG_PATH), { recursive: true })
+      await writeFile(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n', 'utf8')
+    } catch (error) {
+      ctx.logger.warn(`${NAME}: failed to persist config: ${String(error)}`)
+    }
+  }
+
+  // ---------- 无命名规则解析（与动态版验证过的逻辑一致） ----------
+  function kebab(value) {
+    return String(value).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').replace(/-+$/, '')
+  }
+  function hashText(text) {
+    let h = 5381
+    for (let i = 0; i < text.length; i++) h = (((h << 5) + h) + text.charCodeAt(i)) >>> 0
+    return h.toString(36)
+  }
+  function firstLine(text) {
+    const match = /^\s*([^\n\r]*)/.exec(text === undefined || text === null ? '' : String(text))
+    return match === null ? '' : match[1].trim()
+  }
+  function parseFrontmatterFields(raw) {
+    const data = Object.create(null)
+    const lines = raw.split('\n')
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].replace(/\r$/, '')
+      const match = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line)
+      if (match === null) continue
+      const key = match[1]
+      let value = match[2].trim()
+      const first = value.charAt(0)
+      const last = value.charAt(value.length - 1)
+      if ((first === '"' && last === '"' && value.length >= 2) || (first === "'" && last === "'" && value.length >= 2)) value = value.slice(1, -1)
+      else if (value === 'true' || value === 'false') value = value === 'true'
+      else if (/^-?\d+$/.test(value)) value = Number(value)
+      data[key] = value
+    }
+    return data
+  }
+  function parseFrontmatter(text) {
+    if (typeof text !== 'string' || text.length === 0) return null
+    const firstEnd = text.indexOf('\n')
+    if (firstEnd < 0) return null
+    if (text.slice(0, firstEnd).replace(/\r$/, '') !== '---') return null
+    let lineStart = firstEnd + 1
+    while (lineStart <= text.length) {
+      const nextNewline = text.indexOf('\n', lineStart)
+      const lineEnd = nextNewline < 0 ? text.length : nextNewline
+      if (text.slice(lineStart, lineEnd).replace(/\r$/, '') === '---') {
+        const bodyStart = nextNewline < 0 ? text.length : nextNewline + 1
+        return { data: parseFrontmatterFields(text.slice(firstEnd + 1, lineStart)), body: text.slice(bodyStart) }
+      }
+      if (nextNewline < 0) return null
+      lineStart = nextNewline + 1
+    }
+    return null
+  }
+  function parseSkill(text, rel) {
+    const fm = parseFrontmatter(text)
+    const fileName = rel.replace(/^.*[\\/]/, '')
+    const stem = fileName.replace(/\.md$/i, '')
+    let name = null
+    let description = null
+    let whenToUse
+    let metadata
+    if (fm !== null) {
+      if (typeof fm.data.name === 'string' && fm.data.name.trim() !== '') name = fm.data.name.trim()
+      if (typeof fm.data.description === 'string' && fm.data.description.trim() !== '') description = fm.data.description.trim()
+      if (typeof fm.data['whenToUse'] === 'string' && fm.data['whenToUse'].trim() !== '') whenToUse = fm.data['whenToUse'].trim()
+      if (fm.data.metadata !== null && typeof fm.data.metadata === 'object' && !Array.isArray(fm.data.metadata)) metadata = fm.data.metadata
+    }
+    if (name === null) name = stem
+    let finalName = kebab(name)
+    if (finalName === '') finalName = 'skill-' + hashText(rel)
+    if (finalName.length > 64) finalName = finalName.slice(0, 64).replace(/-+$/, '')
+    const body = fm === null ? text : fm.body
+    if (description === null) {
+      description = firstLine(body)
+      if (description === '') description = 'Skill loaded from ' + rel
+    }
+    return { name: finalName, description, whenToUse, metadata, content: String(body).trim() }
+  }
+
+  // ---------- 递归扫描 ----------
+  async function walk(dir, rel, found, errors, depth, budget) {
+    if (depth > 24 || budget.count >= 4000) return
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch (error) {
+      errors.push(`listDir failed ${rel}: ${String(error)}`)
+      return
+    }
+    for (const entry of entries) {
+      if (budget.count >= 4000) break
+      budget.count++
+      const childRel = rel === '' ? entry.name : rel + '/' + entry.name
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        await walk(full, childRel, found, errors, depth + 1, budget)
+      } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
+        let text
+        try {
+          text = await readFile(full, 'utf8')
+        } catch (error) {
+          errors.push(`read failed ${childRel}: ${String(error)}`)
+          continue
+        }
+        const parsed = parseSkill(text, childRel)
+        found.push({ name: parsed.name, description: parsed.description, whenToUse: parsed.whenToUse, rel: childRel, path: full, metadata: parsed.metadata })
+      }
+    }
+  }
+
+  async function collectOtherSkills() {
+    try {
+      const list = await skills.list({})
+      const out = []
+      for (const s of list) {
+        if (s === null || typeof s !== 'object' || s.provider === 'skills-hub') continue
+        out.push({
+          name: typeof s.name === 'string' ? s.name : '',
+          description: typeof s.description === 'string' ? s.description : '',
+          provider: typeof s.provider === 'string' ? s.provider : '',
+          source: typeof s.source === 'string' ? s.source : '',
+        })
+      }
+      return out
+    } catch (_) {
+      return []
+    }
+  }
+
+  async function scanNow() {
+    const gen = ++generation
+    state.scanning = true
+    state.scanError = ''
+    const errors = []
+    const found = []
+    try {
+      const root = resolve(config.folder)
+      let info
+      try {
+        info = await stat(root)
+      } catch (_) {
+        info = undefined
+      }
+      if (info === undefined) {
+        state.folderExists = false
+        errors.push(`folder not found: ${config.folder}`)
+      } else if (!info.isDirectory()) {
+        state.folderExists = false
+        errors.push(`not a directory: ${config.folder}`)
+      } else {
+        state.folderExists = true
+        await walk(root, '', found, errors, 0, { count: 0 })
+      }
+    } catch (error) {
+      errors.push(String(error))
+    }
+    if (gen !== generation) return
+    const seen = Object.create(null)
+    const out = []
+    for (const s of found) {
+      if (seen[s.name] === true) continue
+      seen[s.name] = true
+      out.push(s)
+    }
+    out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    config.selected = config.selected.filter((name) => seen[name] === true)
+    state.skills = out
+    state.scanError = errors.join('; ')
+    state.scanned = true
+    state.scanning = false
+    state.scanTime = new Date().toISOString()
+    state.otherSkills = await collectOtherSkills()
+    try { invalidate() } catch (_) {}
+    ctx.logger.info(`[${NAME}] scan complete: ${out.length} skills, errors: ${errors.length === 0 ? 'none' : errors.join('; ')}`)
+  }
+
+  function scheduleScan() {
+    if (scanPromise !== null) return scanPromise
+    const promise = scanNow().catch((error) => {
+      state.scanError = String(error)
+      state.scanning = false
+      ctx.logger.error(`[${NAME}] scan failed: ${String(error)}`)
+    }).finally(() => {
+      scanPromise = null
+    })
+    scanPromise = promise
+    return promise
+  }
+
+  // ---------- skills 提供者：只暴露已勾选技能 ----------
+  ctx.effect(() => skills.registerProvider((control) => {
+    invalidate = () => {
+      try { control.invalidate() } catch (_) {}
+    }
+    return {
+      name: 'skills-hub',
+      async list(options) {
+        const signal = options === undefined ? undefined : options.signal
+        const selectedSet = Object.create(null)
+        for (const name of config.selected) selectedSet[name] = true
+        const out = []
+        for (const s of state.skills) {
+          if (signal !== undefined && signal.aborted) break
+          if (selectedSet[s.name] !== true) continue
+          const candidate = {
+            name: s.name,
+            description: s.description,
+            invocation: { modelInvocable: true, userInvocable: true },
+            source: 'custom',
+            provider: 'skills-hub',
+            rank: 350,
+            locator: { path: s.path, rel: s.rel },
+            resourceBase: { kind: 'directory', path: config.folder },
+            path: s.path,
+          }
+          if (s.whenToUse !== undefined) candidate.whenToUse = s.whenToUse
+          out.push(candidate)
+        }
+        return out
+      },
+      async get(candidate, options) {
+        const signal = options === undefined ? undefined : options.signal
+        const loc = candidate === null || candidate === undefined ? null : candidate.locator
+        const path = loc === null || loc === undefined ? undefined : loc.path
+        if (typeof path !== 'string' || path === '') return undefined
+        if (signal !== undefined && signal.aborted) return undefined
+        let text
+        try {
+          text = await readFile(path, 'utf8')
+        } catch (_) {
+          return undefined
+        }
+        if (signal !== undefined && signal.aborted) return undefined
+        const rel = loc === null || loc === undefined ? '' : loc.rel
+        const parsed = parseSkill(text, typeof rel === 'string' ? rel : '')
+        const definition = {
+          name: candidate.name,
+          description: parsed.description,
+          invocation: { modelInvocable: true, userInvocable: true },
+          source: 'custom',
+          provider: 'skills-hub',
+          resourceBase: { kind: 'directory', path: config.folder },
+          path,
+          content: parsed.content,
+        }
+        if (parsed.whenToUse !== undefined) definition.whenToUse = parsed.whenToUse
+        if (parsed.metadata !== undefined) definition.metadata = parsed.metadata
+        return definition
+      },
+    }
+  }), `${NAME} provider`)
+
+  // ---------- Client JSON 视图 ----------
+  function buildView() {
+    const set = Object.create(null)
+    for (const name of config.selected) set[name] = true
+    const skillRows = []
+    for (const s of state.skills) {
+      skillRows.push({
+        name: s.name,
+        description: s.description,
+        whenToUse: s.whenToUse === undefined ? null : s.whenToUse,
+        rel: s.rel,
+        path: s.path,
+        selected: set[s.name] === true,
+      })
+    }
+    return {
+      folder: config.folder,
+      folderExists: state.folderExists,
+      scanned: state.scanned,
+      scanning: state.scanning,
+      scanTime: state.scanTime,
+      scanError: state.scanError,
+      skills: skillRows,
+      selected: config.selected.slice(),
+      otherSkills: state.otherSkills.slice(),
+    }
+  }
+
+  // ---------- Web 路由 ----------
+  if (webServer !== undefined) {
+    const sendJson = (res, code, value) => {
+      const body = JSON.stringify(value)
+      res.writeHead(code, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(body),
+        'Cache-Control': 'no-store',
+      })
+      res.end(body)
+    }
+    const readJsonBody = (req) => new Promise((resolveBody) => {
+      const chunks = []
+      let size = 0
+      req.on('data', (chunk) => {
+        size += chunk.length
+        if (size <= 1024 * 1024) chunks.push(chunk)
+      })
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        try {
+          resolveBody(raw === '' ? {} : JSON.parse(raw))
+        } catch (_) {
+          resolveBody({})
+        }
+      })
+      req.on('error', () => resolveBody({}))
+    })
+
+    ctx.effect(() => webServer.register({
+      kind: 'prefix',
+      path: '/skills-hub',
+      handler: async (req, res) => {
+        try {
+          const pathname = new URL(req.url, 'http://localhost').pathname.replace(/\/+$/, '')
+          if (req.method === 'GET' && pathname === '/skills-hub/state') {
+            return sendJson(res, 200, await buildView())
+          }
+          if (req.method === 'POST' && pathname === '/skills-hub/set-folder') {
+            const body = await readJsonBody(req)
+            const folder = typeof body.path === 'string' ? body.path.trim() : ''
+            if (folder !== '') {
+              config.folder = folder
+              await persistConfig()
+            }
+            await scheduleScan()
+            return sendJson(res, 200, await buildView())
+          }
+          if (req.method === 'POST' && pathname === '/skills-hub/set-selected') {
+            const body = await readJsonBody(req)
+            const names = Array.isArray(body.names) ? body.names.filter((name) => typeof name === 'string') : []
+            const known = Object.create(null)
+            for (const s of state.skills) known[s.name] = true
+            const next = []
+            for (const name of names) {
+              if (known[name] === true && !next.includes(name)) next.push(name)
+            }
+            config.selected = next
+            try { invalidate() } catch (_) {}
+            await persistConfig()
+            return sendJson(res, 200, await buildView())
+          }
+          if (req.method === 'POST' && pathname === '/skills-hub/reload') {
+            await scheduleScan()
+            return sendJson(res, 200, await buildView())
+          }
+          sendJson(res, 404, { error: 'not found' })
+        } catch (error) {
+          ctx.logger.warn(`[${NAME}] route error: ${String(error)}`)
+          try {
+            sendJson(res, 500, { error: String(error) })
+          } catch (_) {}
+        }
+      },
+    }), `${NAME} web route`)
+  }
+
+  // ---------- 启动 ----------
+  void (async () => {
+    await loadConfig()
+    await scheduleScan()
+  })()
+}

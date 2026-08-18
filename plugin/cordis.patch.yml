@@ -1,0 +1,4 @@
+# dsh-skills-hub bundle layer
+- insert:
+    - id: skills-hub
+      name: 'dsh-skills-hub'
