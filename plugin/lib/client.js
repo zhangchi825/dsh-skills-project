@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-skills-hub',
+  id: '@zhangchi835/skill-manager',
   factory: (require) => {
     var module = { exports: {} }
     var exports = module.exports
@@ -49,10 +49,10 @@ window.__ModuleLoader__.load({
     ].join('\n')
     ;(function installCss() {
       if (typeof document === 'undefined') return
-      const tagId = 'dsh-skills-hub/SkillsHub.css'
+      const tagId = 'skill-manager/SkillsHub.css'
       if (document.querySelector('style[data-plugin-css="' + tagId + '"]') === null) {
         const tag = document.createElement('style')
-        tag.dataset.plugin = 'dsh-skills-hub'
+        tag.dataset.plugin = '@zhangchi835/skill-manager'
         tag.dataset.pluginCss = tagId
         tag.textContent = CSS
         document.head.appendChild(tag)
@@ -61,7 +61,7 @@ window.__ModuleLoader__.load({
 
     // ---------- HTTP API（永久版经 webServer 路由，替代动态版 host.call） ----------
     function api(path, body) {
-      return fetch('/skills-hub' + path, {
+      return fetch('/skill-manager' + path, {
         method: body === undefined ? 'GET' : 'POST',
         headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),

@@ -1,24 +1,26 @@
 /**
- * dsh-skills-hub — permanent host plugin.
+ * @zhangchi835/skill-manager — permanent host plugin.
  *
  * - Scans a configured folder recursively; EVERY .md file is a skill
  *   (no SKILL.md / kebab-case / frontmatter naming rules).
- * - Registers a `skills-hub` provider on ctx.skills that exposes EXACTLY the
- *   skills the user selected in the composer picker (select-to-enable).
- * - Persists { folder, selected } in ~/.dsh/skills-hub.json across restarts.
- * - Serves JSON endpoints under /skills-hub for the web client:
- *   GET  /skills-hub/state
- *   POST /skills-hub/set-folder   { path }
- *   POST /skills-hub/set-selected { names: string[] }
- *   POST /skills-hub/reload
+ * - Registers a `skill-manager` provider on ctx.skills that exposes EXACTLY
+ *   the skills the user selected in the composer picker (select-to-enable).
+ * - Persists { folder, selected } in ~/.dsh/skill-manager.json across
+ *   restarts (migrates a legacy ~/.dsh/skills-hub.json on first run).
+ * - Serves JSON endpoints under /skill-manager for the web client:
+ *   GET  /skill-manager/state
+ *   POST /skill-manager/set-folder   { path }
+ *   POST /skill-manager/set-selected { names: string[] }
+ *   POST /skill-manager/reload
  */
 import { readdir, readFile, stat, mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve, dirname } from 'node:path'
 import { homedir } from 'node:os'
 
-const NAME = 'dsh-skills-hub'
+const NAME = 'skill-manager'
 const DEFAULT_FOLDER = join(homedir(), '.dsh', 'skills')
-const CONFIG_PATH = join(homedir(), '.dsh', 'skills-hub.json')
+const CONFIG_PATH = join(homedir(), '.dsh', 'skill-manager.json')
+const LEGACY_CONFIG_PATH = join(homedir(), '.dsh', 'skills-hub.json')
 
 export const inject = ['skills', 'webServer']
 
@@ -43,12 +45,25 @@ export function apply(ctx) {
   let invalidate = function () {}
 
   async function loadConfig() {
+    let raw = null
     try {
-      const parsed = JSON.parse(await readFile(CONFIG_PATH, 'utf8'))
-      if (typeof parsed.folder === 'string' && parsed.folder.trim() !== '') config.folder = parsed.folder.trim()
-      if (Array.isArray(parsed.selected)) config.selected = parsed.selected.filter((name) => typeof name === 'string')
+      raw = await readFile(CONFIG_PATH, 'utf8')
     } catch (_) {
-      // 首次运行或配置损坏：使用默认值
+      // 新配置不存在：尝试迁移旧版 skills-hub.json
+      try {
+        raw = await readFile(LEGACY_CONFIG_PATH, 'utf8')
+      } catch (_) {
+        raw = null
+      }
+    }
+    if (raw !== null) {
+      try {
+        const parsed = JSON.parse(raw)
+        if (typeof parsed.folder === 'string' && parsed.folder.trim() !== '') config.folder = parsed.folder.trim()
+        if (Array.isArray(parsed.selected)) config.selected = parsed.selected.filter((name) => typeof name === 'string')
+      } catch (_) {
+        // 配置损坏：使用默认值
+      }
     }
   }
   async function persistConfig() {
@@ -171,7 +186,7 @@ export function apply(ctx) {
       const list = await skills.list({})
       const out = []
       for (const s of list) {
-        if (s === null || typeof s !== 'object' || s.provider === 'skills-hub') continue
+        if (s === null || typeof s !== 'object' || s.provider === 'skill-manager') continue
         out.push({
           name: typeof s.name === 'string' ? s.name : '',
           description: typeof s.description === 'string' ? s.description : '',
@@ -251,7 +266,7 @@ export function apply(ctx) {
       try { control.invalidate() } catch (_) {}
     }
     return {
-      name: 'skills-hub',
+      name: 'skill-manager',
       async list(options) {
         const signal = options === undefined ? undefined : options.signal
         const selectedSet = Object.create(null)
@@ -265,7 +280,7 @@ export function apply(ctx) {
             description: s.description,
             invocation: { modelInvocable: true, userInvocable: true },
             source: 'custom',
-            provider: 'skills-hub',
+            provider: 'skill-manager',
             rank: 350,
             locator: { path: s.path, rel: s.rel },
             resourceBase: { kind: 'directory', path: config.folder },
@@ -296,7 +311,7 @@ export function apply(ctx) {
           description: parsed.description,
           invocation: { modelInvocable: true, userInvocable: true },
           source: 'custom',
-          provider: 'skills-hub',
+          provider: 'skill-manager',
           resourceBase: { kind: 'directory', path: config.folder },
           path,
           content: parsed.content,
@@ -337,81 +352,79 @@ export function apply(ctx) {
   }
 
   // ---------- Web 路由 ----------
-  if (webServer !== undefined) {
-    const sendJson = (res, code, value) => {
-      const body = JSON.stringify(value)
-      res.writeHead(code, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Length': Buffer.byteLength(body),
-        'Cache-Control': 'no-store',
-      })
-      res.end(body)
-    }
-    const readJsonBody = (req) => new Promise((resolveBody) => {
-      const chunks = []
-      let size = 0
-      req.on('data', (chunk) => {
-        size += chunk.length
-        if (size <= 1024 * 1024) chunks.push(chunk)
-      })
-      req.on('end', () => {
-        const raw = Buffer.concat(chunks).toString('utf8')
-        try {
-          resolveBody(raw === '' ? {} : JSON.parse(raw))
-        } catch (_) {
-          resolveBody({})
-        }
-      })
-      req.on('error', () => resolveBody({}))
+  const sendJson = (res, code, value) => {
+    const body = JSON.stringify(value)
+    res.writeHead(code, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body),
+      'Cache-Control': 'no-store',
     })
-
-    ctx.effect(() => webServer.register({
-      kind: 'prefix',
-      path: '/skills-hub',
-      handler: async (req, res) => {
-        try {
-          const pathname = new URL(req.url, 'http://localhost').pathname.replace(/\/+$/, '')
-          if (req.method === 'GET' && pathname === '/skills-hub/state') {
-            return sendJson(res, 200, await buildView())
-          }
-          if (req.method === 'POST' && pathname === '/skills-hub/set-folder') {
-            const body = await readJsonBody(req)
-            const folder = typeof body.path === 'string' ? body.path.trim() : ''
-            if (folder !== '') {
-              config.folder = folder
-              await persistConfig()
-            }
-            await scheduleScan()
-            return sendJson(res, 200, await buildView())
-          }
-          if (req.method === 'POST' && pathname === '/skills-hub/set-selected') {
-            const body = await readJsonBody(req)
-            const names = Array.isArray(body.names) ? body.names.filter((name) => typeof name === 'string') : []
-            const known = Object.create(null)
-            for (const s of state.skills) known[s.name] = true
-            const next = []
-            for (const name of names) {
-              if (known[name] === true && !next.includes(name)) next.push(name)
-            }
-            config.selected = next
-            try { invalidate() } catch (_) {}
-            await persistConfig()
-            return sendJson(res, 200, await buildView())
-          }
-          if (req.method === 'POST' && pathname === '/skills-hub/reload') {
-            await scheduleScan()
-            return sendJson(res, 200, await buildView())
-          }
-          sendJson(res, 404, { error: 'not found' })
-        } catch (error) {
-          ctx.logger.warn(`[${NAME}] route error: ${String(error)}`)
-          try {
-            sendJson(res, 500, { error: String(error) })
-          } catch (_) {}
-        }
-      },
-    }), `${NAME} web route`)
+    res.end(body)
   }
+  const readJsonBody = (req) => new Promise((resolveBody) => {
+    const chunks = []
+    let size = 0
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size <= 1024 * 1024) chunks.push(chunk)
+    })
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      try {
+        resolveBody(raw === '' ? {} : JSON.parse(raw))
+      } catch (_) {
+        resolveBody({})
+      }
+    })
+    req.on('error', () => resolveBody({}))
+  })
+
+  ctx.effect(() => webServer.register({
+    kind: 'prefix',
+    path: '/skill-manager',
+    handler: async (req, res) => {
+      try {
+        const pathname = new URL(req.url, 'http://localhost').pathname.replace(/\/+$/, '')
+        if (req.method === 'GET' && pathname === '/skill-manager/state') {
+          return sendJson(res, 200, await buildView())
+        }
+        if (req.method === 'POST' && pathname === '/skill-manager/set-folder') {
+          const body = await readJsonBody(req)
+          const folder = typeof body.path === 'string' ? body.path.trim() : ''
+          if (folder !== '') {
+            config.folder = folder
+            await persistConfig()
+          }
+          await scheduleScan()
+          return sendJson(res, 200, await buildView())
+        }
+        if (req.method === 'POST' && pathname === '/skill-manager/set-selected') {
+          const body = await readJsonBody(req)
+          const names = Array.isArray(body.names) ? body.names.filter((name) => typeof name === 'string') : []
+          const known = Object.create(null)
+          for (const s of state.skills) known[s.name] = true
+          const next = []
+          for (const name of names) {
+            if (known[name] === true && !next.includes(name)) next.push(name)
+          }
+          config.selected = next
+          try { invalidate() } catch (_) {}
+          await persistConfig()
+          return sendJson(res, 200, await buildView())
+        }
+        if (req.method === 'POST' && pathname === '/skill-manager/reload') {
+          await scheduleScan()
+          return sendJson(res, 200, await buildView())
+        }
+        sendJson(res, 404, { error: 'not found' })
+      } catch (error) {
+        ctx.logger.warn(`[${NAME}] route error: ${String(error)}`)
+        try {
+          sendJson(res, 500, { error: String(error) })
+        } catch (_) {}
+      }
+    },
+  }), `${NAME} web route`)
 
   // ---------- 启动 ----------
   void (async () => {

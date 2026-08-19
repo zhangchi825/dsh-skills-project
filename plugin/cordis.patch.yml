@@ -1,4 +1,10 @@
-# dsh-skills-hub bundle layer
+# @zhangchi835/skill-manager bundle layer
+# `dsh plugin --profile web add @zhangchi835/skill-manager` 会自动 reconcile
+# 本包进 dsh.profile.bundles 并应用此层。
+# inject 行级硬依赖修复启动并发竞态（行先于服务 apply 导致静默空挂载）。
 - insert:
-    - id: skills-hub
-      name: 'dsh-skills-hub'
+    - id: skill-manager
+      name: '@zhangchi835/skill-manager'
+      inject:
+        - skills
+        - webServer

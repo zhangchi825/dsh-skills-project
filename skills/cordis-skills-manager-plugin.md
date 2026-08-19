@@ -1,14 +1,14 @@
 ---
 name: cordis-skills-manager-plugin
-description: 完整记录 DeepSeek Harness「技能加载与管理」插件（skills-hub）的需求、创建过程、动态版与永久版两套架构、实测验证结果、自查清单与两种安装方式（含 profile 依赖+用户补丁层的正确姿势与踩坑），用于复刻、维护或二次开发。
-whenToUse: 需要复刻、维护该插件，重新安装（动态或永久），或排查"重启后插件消失"类问题时使用。
+description: 完整记录 DeepSeek Harness「技能加载与管理」插件（npm 包 @zhangchi835/skill-manager）的需求、创建过程、动态版与永久版两套架构、实测验证结果、自查清单、npm 发布与一条命令安装方式（dsh plugin --profile web add @zhangchi835/skill-manager），用于复刻、维护或二次开发。
+whenToUse: 需要复刻、维护该插件，发布新版本到 npm，安装/更新永久版，或排查"重启后插件消失/识别不了技能"类问题时使用。
 ---
 
-# DeepSeek Harness 技能加载与管理插件（skills-hub）创建与安装指南
+# DeepSeek Harness 技能加载与管理插件（skill-manager）创建与安装指南
 
 > 本插件有两个交付形态，代码逻辑相同：
 > - **动态版**（Cordis 动态插件，进程内临时）：`code.host` + `code.client` 函数体，经 `cordis_define`/`cordis_run` 安装。
-> - **永久版**（profile 依赖 + 用户补丁层，重启不消失）：npm 包 `dsh-skills-hub` 经 `pnpm add link:` 装入 `~/.dsh/profiles/web` 的 `dependencies`，插件行写在 `cordis.patch.yml` 用户补丁层；源码位于 `<workspace>/plugin/`。
+> - **永久版**（npm 包，重启不消失）：包名 `@zhangchi835/skill-manager`，源码位于 `<workspace>/plugin/`；发布到 npm 后一条命令安装：`dsh plugin --profile web add @zhangchi835/skill-manager`。
 
 ## 一、功能需求
 
@@ -16,7 +16,7 @@ whenToUse: 需要复刻、维护该插件，重新安装（动态或永久），
 2. **无命名规则**：任意子目录、任意文件名（含中文）、有无 YAML frontmatter 的 `.md` 文件都能被加载（修复官方 filesystem 提供者只认 `SKILL.md`、kebab-case 名称、强制 frontmatter 的限制）。
 3. **管理所有 skills**：设置页提供「技能管理」面板：配置文件夹、重新扫描、查看全部技能与描述，**不提供启用/停用开关**。
 4. **会话技能选择**：在输入框工具行的「模式」（访问模式/权限选择器）之后添加「技能」勾选器；勾选哪个技能就只启用哪个（精确启用，既不是默认全启用，也不是全部不启用）。未勾选的技能不出现在 `/技能` 菜单和模型可见的 `<available_skills>` 目录中。
-5. **安装自查面板（仅动态版）**：在 `cordis_run` 卡片中渲染状态面板（文件夹、扫描结果、已选技能、错误信息）；永久版没有 cordis_run 卡片，状态经 `/skills-hub/state` 路由获取。
+5. **安装自查面板（仅动态版）**：在 `cordis_run` 卡片中渲染状态面板（文件夹、扫描结果、已选技能、错误信息）；永久版没有 cordis_run 卡片，状态经 `/skill-manager/state` 路由获取。
 
 ## 二、运行机制调研（创建过程第 1 步）
 
@@ -65,9 +65,9 @@ whenToUse: 需要复刻、维护该插件，重新安装（动态或永久），
 | --- | --- | --- |
 | 代码形态 | Guard 沙箱内函数体（无 import/require） | 真实 ESM（`lib/index.js`，`export {apply, inject}`） |
 | 文件读写 | `fs` 服务（受会话沙箱） | `node:fs/promises` 直接读写 |
-| Client↔Host 通信 | Package 私有 `host.call` | `webServer.register({kind:'prefix', path:'/skills-hub', handler})` JSON 路由 + 浏览器 `fetch` |
-| 状态持久化 | 无（进程内存） | `~/.dsh/skills-hub.json`（folder + selected） |
-| 默认文件夹 | `<workspaceRoot>/skills` | `~/.dsh/skills`（已预配置为工作区 skills 文件夹） |
+| Client↔Host 通信 | Package 私有 `host.call` | `webServer.register({kind:'prefix', path:'/skill-manager', handler})` JSON 路由 + 浏览器 `fetch` |
+| 状态持久化 | 无（进程内存） | `~/.dsh/skill-manager.json`（folder + selected；首次运行自动迁移旧版 `~/.dsh/skills-hub.json`） |
+| 默认文件夹 | `<workspaceRoot>/skills` | `~/.dsh/skills`（本机配置已迁移为工作区 skills 文件夹） |
 | 客户端样式注入 | `styles.insert(css)` | `document.createElement('style')`（`window.__ModuleLoader__.load` 格式，`require('react')`） |
 | Run 卡片面板 | 有（`tool.view.cordis` key self） | 无 |
 | 依赖 | 无 | **只用 node: 内置模块**（避免 profile 解析不到第三方包） |
@@ -78,7 +78,7 @@ whenToUse: 需要复刻、维护该插件，重新安装（动态或永久），
 2. **动态版 v1**：`cordis_define`（new，idPrefix `skhub`）→ 自查（见下节）→ `cordis_run` → 用户在 Run 卡片批准 → `running`，四处 UI 实时挂载确认。
 3. **重启丢失事件**：DSH 进程重启后动态插件整体消失（定义/版本/运行态均在进程内存）。→ 结论：动态插件是进程内临时扩展；要持久必须走 profile 依赖 + 用户补丁层。
 4. **临时恢复**：同代码重新 `cordis_define`（新进程内同 idPrefix 得到同名 `skhub-1`）+ `cordis_run` + 批准。
-5. **永久版打包**：按「方式 B」把插件源码改写为真实 ESM 包（`<workspace>/plugin/`，只用 node: 内置依赖），`pnpm add link:` 装进 web profile 的 `dependencies`，插件行写进用户补丁层 `cordis.patch.yml`（**不放进 `dsh.profile.bundles`**——实测 bundles 路径行不通），预检 + 端到端验证通过，重启后接管。
+5. **永久版打包与发布**：把插件源码改写为真实 ESM 包 `<workspace>/plugin/`（包名 `@zhangchi835/skill-manager`，只用 node: 内置依赖），本地 `pnpm add link:` 联调通过后发布到 npm；用户一条命令安装：`dsh plugin --profile web add @zhangchi835/skill-manager`（包声明 `dsh.bundle.patch`，CLI 自动 reconcile 进 `dsh.profile.bundles`）。
 6. 每个 Package 不可变；改代码 = 追加新 Package（`kind:'existing'`），`mode:'update'` 切换，`mode:'run'` 回滚。
 
 动态版日常操作速查：`cordis_define`（new/existing）→ `cordis_run`（首次 run / 换版本 update）。返回 `awaiting-approval` 表示等待 UI 批准；返回 `starting` 表示进入异步流程，等系统通知最终结果。诊断用 `cordis_inspect_self(pluginId, packageId)`。
@@ -96,11 +96,12 @@ whenToUse: 需要复刻、维护该插件，重新安装（动态或永久），
    - 未知名称被裁剪；文件夹不存在只报错不崩溃；重新扫描生效；变更触发 `invalidate`。
 4. 全部通过后再 `cordis_run` 安装；安装后用 `cordis_inspect_self(pluginId, packageId)` 读运行时诊断复核。
 
-**永久版（17/17 通过）**——在 profile 目录内临时脚本（验证后已清理）：
+**永久版（17/17 通过，更名后 13/13 复验通过）**——在 profile 目录内临时脚本（验证后已清理）：
 
 1. `node --check` 编译检查 `plugin/lib/index.js`、`plugin/lib/client.js`。
-2. 组合预检：`import { loadProfile, composeEntries } from '@deepseek-ai/dsh-app-boot'`，`loadProfile('dsh','web',<dsh 安装锚点 package.json>)` + `composeEntries` —— 确认 `skills-hub` 行进入组合条目（实测 142 条中命中）。
-3. 端到端：mock `ctx`（skills/webServer/effect/logger）直接 `import` 真实 `plugin/lib/index.js`，用 mock req/res 调用四条路由断言：boot 扫描、set-folder 扫描真实文件夹、中文文件哈希名、选择即启用语义、`get()` 完整内容、配置持久化到 `~/.dsh/skills-hub.json`、invalidate 触发。
+2. 组合预检：`import { loadProfile, composeEntries } from '@deepseek-ai/dsh-app-boot'`，`loadProfile('dsh','web',<dsh 安装锚点 package.json>)` + `composeEntries` —— 确认 `skill-manager` 行进入组合条目（实测 142 条中命中）。
+3. 端到端：mock `ctx`（skills/webServer/effect/logger）直接 `import` 真实 `plugin/lib/index.js`，用 mock req/res 调用四条路由断言：boot 扫描、set-folder 扫描真实文件夹、中文文件哈希名、选择即启用语义、`get()` 完整内容、配置持久化到 `~/.dsh/skill-manager.json`（含旧 `skills-hub.json` 迁移）、invalidate 触发。
+4. **并发竞态复现**（关键）：真实 `cordis-plugin-loader` + 真实 `SkillRegistry`/`WebServer`，`root.baseUrl='file:///…/profiles/web/'`、`await root.plugin(Loader)`（不传 config）、服务与行**同时** `Promise.all` 挂载，随后 `GET /skill-manager/state` 断言返回 JSON——验证 `inject: ['skills','webServer']` 修复生效。
 
 ## 六、安装方式
 
@@ -115,29 +116,37 @@ whenToUse: 需要复刻、维护该插件，重新安装（动态或永久），
 
 **注意：动态插件只在当前 DSH 进程内存中，重启进程即消失（设计如此），需要持久请用方式 B。**
 
-### 方式 B：永久安装（profile 依赖 + 用户补丁层，重启不消失）——已验证实例
+### 方式 B：永久安装（npm 拉取，一条命令）——已发布
 
-原理（**经实践验证的正确姿势**）：把插件包用 `pnpm add link:` 装进 `~/.dsh/profiles/<name>/` 的 **`dependencies`**（使包在 profile 的 `node_modules` 中可解析），再把**插件行写进 profile 的用户补丁层 `cordis.patch.yml`**（DSH 启动时该层在全部 bundle 层之后应用，行随组合永久挂载）。**不要**把包名追加进 `dsh.profile.bundles`——bundle 层是给自带组合补丁的官方 bundle 包用的，用户自装插件放进 bundles 实测行不通（依赖解析/挂载均不生效），`dependencies + 用户补丁行` 才是稳定路径。客户端半无需任何清单条目：`dsh-client-modules` 扫描 profile 依赖里的 `dsh.client` 声明自动加入 wire 图。
+**发布侧（维护者，一次性）：**
 
-实际完成的安装记录（可直接对照检查）：
+1. 包目录 `<workspace>/plugin/`（包名 `@zhangchi835/skill-manager`）已备齐：
+   - `package.json`：`"type":"module"`、`"main":"lib/index.js"`、`exports`（含 `./client`）、`"publishConfig":{"access":"public"}`（scope 包公开访问必需）、`"dsh":{"bundle":{"patch":"./cordis.patch.yml"},"client":{"inject":[],"platform":"web"}}`。
+   - `cordis.patch.yml`：`- insert: [{ id: skill-manager, name: '@zhangchi835/skill-manager', inject: [skills, webServer] }]`（行级 `inject` 与模块内 `inject` 双保险，**发布前勿删**）。
+   - `lib/index.js`：Host 插件（真实 ESM，只用 `node:fs/promises`/`node:path`/`node:os`；**不要依赖第三方包**以免 profile 解析不到）；`export const inject = ['skills','webServer']`；提供者名 `skill-manager`；`ctx.webServer.register({kind:'prefix', path:'/skill-manager', handler})` 四条 JSON 路由（GET `/state`，POST `/set-folder` `/set-selected` `/reload`）；配置持久化 `~/.dsh/skill-manager.json`（首启自动迁移旧 `skills-hub.json`）。
+   - `lib/client.js`：`window.__ModuleLoader__.load({ id:'@zhangchi835/skill-manager', factory(require){...} })`（`require('react')`），插槽注册与动态版相同，**不注册 `tool.view.cordis`**。
+2. 发布：包目录内 `npm login`（首次）+ `npm publish --access public`。
 
-1. 插件包目录：`C:\Users\ZC\Desktop\dsh-skills\plugin\`（包名 `dsh-skills-hub`）：
-   - `package.json`：`"type":"module"`、`"main":"lib/index.js"`、`exports`（含 `./client`）、`"dsh":{"client":{"inject":[],"platform":"web"}}`（`"dsh":{"bundle":{...}}` 可选保留——只有被列为 bundle 时才会被读取，本方式用不到）。
-   - `lib/index.js`：Host 插件（真实 ESM，只用 `node:fs/promises`/`node:path`/`node:os`；**不要依赖第三方包**以免 profile 解析不到）；**`export const inject = ['skills', 'webServer']` 硬依赖**（修复启动并发竞态）；`ctx.skills.registerProvider` 注册提供者；`ctx.webServer.register({kind:'prefix', path:'/skills-hub', handler(req,res)})` 提供 JSON 路由（GET `/state`，POST `/set-folder` `/set-selected` `/reload`）；配置持久化到 `~/.dsh/skills-hub.json`（JSON 结构：`{folder, selected}`）。
-   - `lib/client.js`：`window.__ModuleLoader__.load({ id, factory(require){...} })` 格式（`require('react')` 可用），`export { apply, inject }`；插槽注册与动态版相同（`ctx.slots.inject(...)`），**不注册 `tool.view.cordis`**（永久版没有 cordis_run 卡片）。
-2. 安装到 dependencies：`cd ~/.dsh/profiles/web && pnpm add "link:C:/Users/ZC/Desktop/dsh-skills/plugin"`（**必须用 `link:` 协议**——软链指向源目录，改源文件即时生效；`file:` 协议会把源码**复制**进 profile，之后改源文件不会同步，导致"改了代码却不生效/识别不了技能"的疑难杂症。若已用 file: 安装，先 `pnpm remove` 再 `link:` 重装，或每次改完重跑 `pnpm add`）。
-3. **插件行写进用户补丁层** `~/.dsh/profiles/web/cordis.patch.yml`（**不是 bundles**）：
-   ```yaml
-   - insert:
-       - id: skills-hub
-         name: 'dsh-skills-hub'
-         inject:
-           - skills
-           - webServer
-   ```
-   `name` 指向依赖包名，Loader 从 profile 的 `node_modules` 解析并挂载其 `lib/index.js` 导出的 `apply/inject`；`id` 全局唯一；行级 `inject` 与模块内 `inject` 双保险。
-4. 预检（重启前）：临时脚本 `import { loadProfile, composeEntries } from '@deepseek-ai/dsh-app-boot'` → `loadProfile('dsh','web','C:/Users/ZC/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh/package.json')` → `composeEntries([...各 bundle 层 patches, ...用户补丁层])`，确认含 `{id:'skills-hub', name:'dsh-skills-hub'}` 条目。
-5. 重启 DSH 进程 → 插件自动挂载（设置/勾选状态从 `~/.dsh/skills-hub.json` 恢复）。重启后动态版消失属预期，永久版接替同一套 UI。验证：`curl http://127.0.0.1:<端口>/skills-hub/state` 返回 JSON。
+**安装侧（用户，一条命令）：**
+
+```bash
+dsh plugin --profile web add @zhangchi835/skill-manager
+```
+
+CLI 自动完成：① 把包 `pnpm add` 进 `~/.dsh/profiles/web` 的 dependencies；② 因包声明 `dsh.bundle.patch`，reconcile 自动追加进 `dsh.profile.bundles`，插件行随之进入组合。**重启 DSH 进程后生效**，验证 `curl http://127.0.0.1:<端口>/skill-manager/state` 返回 JSON。
+
+**手动备选**（不用 dsh plugin CLI 时）：`cd ~/.dsh/profiles/web && pnpm add @zhangchi835/skill-manager`，再把下行写进 `~/.dsh/profiles/web/cordis.patch.yml`（用户补丁层）：
+
+```yaml
+- insert:
+    - id: skill-manager
+      name: '@zhangchi835/skill-manager'
+      inject:
+        - skills
+        - webServer
+```
+
+**本地开发联调**（改代码即时生效）：`cd ~/.dsh/profiles/web && pnpm add "link:<包目录绝对路径>"`（`link:` 是软链；`file:` 会复制、改源不同步——"改了代码却不生效"的坑）。发布后回切：`pnpm add @zhangchi835/skill-manager@latest`。
 
 ## 七、自查清单（bug 检查）
 
@@ -150,21 +159,22 @@ whenToUse: 需要复刻、维护该插件，重新安装（动态或永久），
 - [ ] 文件夹不存在/不是目录/fs 服务缺失 → 状态提示而非崩溃
 - [ ] 重名技能按名去重；扫描后裁剪已不存在的勾选
 - [ ] （永久版）插件包源码只用 node: 内置 import，`node --check` 通过
-- [ ] （永久版）**Host 行必须 `inject: ['skills','webServer']` 硬依赖**——Loader 并发挂载各行，若用 `ctx.get()` 判空，行可能先于服务 apply 而静默空返回（fiber 显示已激活、无报错、贡献为零，boot 审计查不出），表现为"插件装了但识别不了任何技能、路由 404"
+- [ ] （永久版）**Host 行必须 `inject: ['skills','webServer']` 硬依赖**（模块内 + `cordis.patch.yml` 行级双保险）——Loader 并发挂载各行，若用 `ctx.get()` 判空，行可能先于服务 apply 而静默空返回（fiber 显示已激活、无报错、贡献为零，boot 审计查不出），表现为"插件装了但识别不了任何技能、路由 404"
+- [ ] （永久版）发布前：`package.json` 含 `publishConfig.access=public`（scope 包）、`dsh.bundle.patch` 指向 `cordis.patch.yml`（`dsh plugin add` 的自动 reconcile 依赖它）
 - [ ] （永久版）安装前跑 `loadProfile`+`composeEntries` 预检，确认插件行进入组合
-- [ ] （永久版）依赖用 `link:` 软链安装；改源文件后无需重装
-- [ ] （永久版）配置写入 `~/.dsh/skills-hub.json` 带异常兜底，损坏时回退默认值
+- [ ] （永久版）本地联调用 `link:` 软链；`file:` 会复制源码、改源不同步
+- [ ] （永久版）配置写入 `~/.dsh/skill-manager.json` 带异常兜底，损坏回退默认值，首启迁移旧 `~/.dsh/skills-hub.json`
 - [ ] （永久版）客户端不注册 `tool.view.cordis`；CSS 用 `document.createElement('style')` 且带重复安装保护
-- [ ] （永久版）用真实 Loader + 真实 SkillRegistry/WebServer 在本地**并发**挂载复现（`_repro-race` 模式）：`root.baseUrl = 'file:///…/profiles/web/'`、`await root.plugin(Loader)`（无 config）、服务与行同时 `Promise.all` 挂载、随后请求 `/skills-hub/state` 断言 JSON
+- [ ] （永久版）用真实 Loader + 真实 SkillRegistry/WebServer 在本地**并发**挂载复现：`root.baseUrl = 'file:///…/profiles/web/'`、`await root.plugin(Loader)`（无 config）、服务与行同时 `Promise.all` 挂载、随后请求 `/skill-manager/state` 断言 JSON
 
 ## 八、常见问题
 
-- **重启后插件消失**：动态插件只在当前 DSH 进程内存中，重启即清空（设计如此）。临时用：重新 `cordis_define`+`cordis_run`；持久用：按「方式 B」装 profile 依赖 + 用户补丁层行（本插件已装好 `dsh-skills-hub`）。
-- **插件包加到 `dsh.profile.bundles` 行不通**（实践结论）：用户自装插件应放进 `dependencies`（`pnpm add link:`）+ 插件行写入 `cordis.patch.yml` 用户补丁层；`bundles` 列表只装官方 bundle 包（自带 `dsh.bundle.patch` 组合补丁的那些），把本地插件包名加进 bundles 实测不生效。
+- **重启后插件消失**：动态插件只在当前 DSH 进程内存中，重启即清空（设计如此）。临时用：重新 `cordis_define`+`cordis_run`；持久用：`dsh plugin --profile web add @zhangchi835/skill-manager`（方式 B）。
+- **npm 安装/更新**：安装 `dsh plugin --profile web add @zhangchi835/skill-manager`；更新 `pnpm add @zhangchi835/skill-manager@latest`（在 profile 目录）。CLI 依赖包声明 `dsh.bundle.patch` 自动 reconcile 进 `dsh.profile.bundles`；若包没声明 bundle 清单，则只能走手动备选（dependencies + 用户补丁行）。早期"手动往 bundles 塞包名行不通"是因为当时行缺 `inject`（并发竞态空挂载）与 `file:` 复制旧代码，而非 bundles 机制本身。
 - **勾选后模型目录没变**：`tool-skill` 在每个 `agent/pre-step` 用 `skills.snapshot()` 重建目录，下一次回合即生效（提供者 `invalidate()` 已清缓存）。
 - **`/技能` 斜杠菜单仍旧**：shipped `dsh-client-ui-skill` 按会话缓存目录，仅在切换预设或重连时失效；勾选器与模型目录始终是权威的。
 - **Host 报 `service "x" is not declared`**：未声明 `inject` 却用 `ctx.x`；改用 `ctx.get('x')` 并判空。
-- **永久版重启后如何确认生效**：设置 → 技能管理 出现本插件页面；`~/.dsh/skills-hub.json` 存在且 `folder` 指向配置的技能文件夹；`curl http://127.0.0.1:<端口>/skills-hub/state` 返回 JSON。
-- **"识别不了文件中的 skill"排查顺序**：① `curl /skills-hub/state` 是否返回 JSON（返回 HTML = Host 行未生效）；② Host 行未生效查三件事——依赖是否用 `link:` 软链（`file:` 复制导致旧代码）、行是否写在用户补丁层 `cordis.patch.yml`（放进 `dsh.profile.bundles` 不生效）、行是否声明了 `inject` 硬依赖（并发挂载竞态导致空挂载）；③ 路由正常但仍无技能 → 检查 `~/.dsh/skills-hub.json` 的 `folder` 与 `selected`（勾选即启用，未勾选不出现在模型目录）。
+- **永久版重启后如何确认生效**：设置 → 技能管理 出现本插件页面；`~/.dsh/skill-manager.json` 存在且 `folder` 指向配置的技能文件夹；`curl http://127.0.0.1:<端口>/skill-manager/state` 返回 JSON。
+- **"识别不了文件中的 skill"排查顺序**：① `curl /skill-manager/state` 是否返回 JSON（返回 HTML = Host 行未生效）；② Host 行未生效查三件事——依赖是否 `link:` 软链或 npm 最新版（`file:` 复制导致旧代码）、行是否声明 `inject` 硬依赖（并发挂载竞态导致空挂载）、行是否进入了组合（`dsh plugin add` 自动 reconcile，或手动写在用户补丁层 `cordis.patch.yml`）；③ 路由正常但仍无技能 → 检查 `~/.dsh/skill-manager.json` 的 `folder` 与 `selected`（勾选即启用，未勾选不出现在模型目录）。
 - **HMR 用户补丁层热重载**：`profiles/<name>/cordis.patch.yml` 由 Cordis HMR 监听、变更后整树重组；但实测在本部署下对已挂载行的重挂载不可靠，改行配置后仍以**重启进程**为准。
 - **动态版与永久版并存**：进程内同时只有动态版在跑时，两版 UI 相同但数据互不相通（动态版内存态 vs 永久版 json 持久态）；重启后仅永久版存活，建议重启前在永久版界面确认勾选，或直接复用同一配置文件路径。
