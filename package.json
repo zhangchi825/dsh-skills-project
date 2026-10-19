@@ -1,12 +1,20 @@
 {
-  "name": "@zhangchi835/skill-manager",
-  "version": "1.0.3",
-  "description": "",
+  "name": "dsh-skills-project",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DeepSeek Harness（DSH）技能管理插件的源码仓库：真正发布到 npm 的包是 plugin/ 目录（@zhangchi835/skill-manager），仓库根目录仅用于开发与文档，不发布。",
   "license": "MIT",
-  "author": "zhangchi",
-  "type": "commonjs",
-  "main": "index.js",
+  "author": "zhangchi <3090416692@qq.com>",
+  "homepage": "https://github.com/zhangchi825/dsh-skills-project#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhangchi825/dsh-skills-project.git"
+  },
+  "bugs": {
+    "url": "https://github.com/zhangchi825/dsh-skills-project/issues"
+  },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "npm --prefix plugin test",
+    "prepublishOnly": "node -e \"console.error('这个仓库根目录是 private 工程壳，不参与发布。请进入 plugin/ 目录，在那里执行 npm publish（包名 @zhangchi835/skill-manager）。'); process.exit(1)\""
   }
 }

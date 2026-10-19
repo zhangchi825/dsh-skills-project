@@ -1,0 +1,15 @@
+# 依赖
+node_modules/
+
+# npm / pnpm 本地缓存与打包产物
+.npm-cache/
+*.tgz
+
+# 本地临时探测/草稿目录（不进入版本库）
+_probe/
+.scratch/
+.tmp/
+
+# 日志与编辑器杂物
+*.log
+Thumbs.db

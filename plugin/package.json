@@ -1,7 +1,7 @@
 {
   "name": "@zhangchi835/skill-manager",
-  "version": "1.0.0",
-  "description": "DeepSeek Harness skill manager plugin: no-naming-rules recursive folder scanning, select-to-enable composer skill picker, and a skills admin page without enable/disable toggles.",
+  "version": "1.1.0",
+  "description": "DeepSeek Harness (DSH) 技能管理插件：从任意文件夹无命名规则递归加载技能（含 SKILL.md 目录型技能、任意位置的单个技能文件），在输入框「模式」选择器旁提供勾选即启用的会话技能选择器，并附带只做配置与展示的「技能管理」设置页。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -18,13 +18,13 @@
       "platform": "web"
     }
   },
-  "publishConfig": {
-    "access": "public"
-  },
   "files": [
     "lib",
     "cordis.patch.yml"
   ],
+  "scripts": {
+    "test": "node test/smoke.mjs"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -33,5 +33,21 @@
     "skills",
     "skill-manager"
   ],
-  "license": "MIT"
+  "author": "zhangchi <3090416692@qq.com>",
+  "license": "MIT",
+  "homepage": "https://github.com/zhangchi825/dsh-skills-project/tree/main/plugin#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhangchi825/dsh-skills-project.git",
+    "directory": "plugin"
+  },
+  "bugs": {
+    "url": "https://github.com/zhangchi825/dsh-skills-project/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
 }

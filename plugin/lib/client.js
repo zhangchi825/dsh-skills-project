@@ -46,6 +46,10 @@ window.__ModuleLoader__.load({
       '.skh-row-desc{font-size:12px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}',
       '.skh-row-rel{font-size:11px;color:var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary));overflow-wrap:anywhere}',
       '.skh-note{font-size:12px;color:var(--dsw-alias-label-tertiary);border:1px dashed var(--dsw-alias-border-l1);border-radius:8px;padding:8px}',
+      '.skh-file-row{display:flex;align-items:center;gap:8px}',
+      '.skh-file-path{flex:1;min-width:0;font-size:12px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.skh-file-x{flex:none;border:1px solid var(--dsw-alias-border-l1);background:transparent;color:var(--dsw-alias-state-error-primary);border-radius:6px;padding:1px 8px;font-size:11px;cursor:pointer;white-space:nowrap}',
+      '.skh-file-x:hover{background:var(--dsw-alias-interactive-bg-hover)}',
     ].join('\n')
     ;(function installCss() {
       if (typeof document === 'undefined') return
@@ -151,8 +155,10 @@ window.__ModuleLoader__.load({
       const [folderDraft, setFolderDraft] = react.useState(null)
       const [draftTouched, setDraftTouched] = react.useState(false)
       if (folderDraft === null && view !== null && !draftTouched) setFolderDraft(view.folder)
+      const [fileDraft, setFileDraft] = react.useState('')
       const skills = view === null ? [] : view.skills
       const others = view === null ? [] : view.otherSkills
+      const files = view === null ? [] : view.files
       const selectedSet = {}
       if (view !== null) for (let i = 0; i < view.selected.length; i++) selectedSet[view.selected[i]] = true
       let statusText = ''
@@ -162,11 +168,24 @@ window.__ModuleLoader__.load({
       else if (view.scanning) statusText = '正在扫描…'
       else if (!view.scanned) statusText = '尚未扫描'
       else if (view.scanError !== '') { statusText = view.scanError; statusErr = true }
-      else statusText = '已扫描 ' + skills.length + ' 个技能' + (view.scanTime === null || view.scanTime === '' ? '' : ' · ' + view.scanTime)
+      else statusText = '已加载 ' + skills.length + ' 个技能' + (view.scanTime === null || view.scanTime === '' ? '' : ' · ' + view.scanTime)
       const applyFolder = () => {
         api('/set-folder', { path: folderDraft === null ? '' : folderDraft }).then(refresh, refresh)
       }
       const reload = () => { api('/reload').then(refresh, refresh) }
+      const setFiles = (next) => { api('/set-files', { files: next }).then(refresh, refresh) }
+      const addFile = () => {
+        const path = fileDraft.trim()
+        if (path === '') return
+        if (files.indexOf(path) >= 0) { setFileDraft(''); return }
+        setFiles(files.concat([path]))
+        setFileDraft('')
+      }
+      const removeFile = (path) => {
+        const next = []
+        for (let i = 0; i < files.length; i++) if (files[i] !== path) next.push(files[i])
+        setFiles(next)
+      }
       return react.createElement('div', { className: 'skh-admin' },
         react.createElement('div', { className: 'skh-title' }, '技能管理'),
         react.createElement('div', { className: 'skh-sub' }, '技能文件夹'),
@@ -179,11 +198,24 @@ window.__ModuleLoader__.load({
           }),
           react.createElement('button', { type: 'button', className: 'skh-btn', onClick: applyFolder }, '保存并加载'),
           react.createElement('button', { type: 'button', className: 'skh-btn', onClick: reload }, '重新扫描')),
+        react.createElement('div', { className: 'skh-sub' }, '单个技能文件（可选，逐个指定加载）'),
+        files.map((f) => react.createElement('div', { key: f, className: 'skh-file-row' },
+          react.createElement('span', { className: 'skh-file-path', title: f }, f),
+          react.createElement('button', { type: 'button', className: 'skh-file-x', onClick: () => removeFile(f) }, '移除'))),
+        react.createElement('div', { className: 'skh-field' },
+          react.createElement('input', {
+            className: 'skh-input',
+            value: fileDraft,
+            placeholder: '单个 .md 技能文件的绝对路径（可放在任意位置）',
+            onChange: (event) => setFileDraft(event.target.value),
+          }),
+          react.createElement('button', { type: 'button', className: 'skh-btn', onClick: addFile }, '添加并加载')),
         react.createElement('div', { className: statusErr ? 'skh-status skh-status-err' : 'skh-status' }, statusText),
-        react.createElement('div', { className: 'skh-sub' }, '本文件夹技能（' + skills.length + '）'),
+        react.createElement('div', { className: 'skh-sub' }, '已加载技能（' + skills.length + '）'),
         skills.map((s) => react.createElement('div', { key: s.name, className: 'skh-row' },
           react.createElement('div', { className: 'skh-row-top' },
             react.createElement('span', { className: 'skh-row-name' }, s.name),
+            s.origin === 'file' ? react.createElement('span', { className: 'skh-badge' }, '文件') : null,
             react.createElement('span', { className: selectedSet[s.name] === true ? 'skh-badge skh-badge-on' : 'skh-badge' }, selectedSet[s.name] === true ? '已选择' : '未选择')),
           react.createElement('div', { className: 'skh-row-desc' }, s.description === null || s.description === '' ? '(无描述)' : s.description),
           react.createElement('div', { className: 'skh-row-rel' }, s.rel))),

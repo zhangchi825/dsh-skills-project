@@ -14,7 +14,7 @@
  *   POST /skill-manager/reload
  */
 import { readdir, readFile, stat, mkdir, writeFile } from 'node:fs/promises'
-import { join, resolve, dirname } from 'node:path'
+import { join, resolve, dirname, basename } from 'node:path'
 import { homedir } from 'node:os'
 
 const NAME = 'skill-manager'
@@ -30,7 +30,7 @@ export function apply(ctx) {
   const skills = ctx.skills
   const webServer = ctx.webServer
 
-  const config = { folder: DEFAULT_FOLDER, selected: [] }
+  const config = { folder: DEFAULT_FOLDER, selected: [], files: [] }
   const state = {
     folderExists: false,
     scanned: false,
@@ -42,6 +42,7 @@ export function apply(ctx) {
   }
   let generation = 0
   let scanPromise = null
+  let scanDirty = false
   let invalidate = function () {}
 
   async function loadConfig() {
@@ -61,10 +62,18 @@ export function apply(ctx) {
         const parsed = JSON.parse(raw)
         if (typeof parsed.folder === 'string' && parsed.folder.trim() !== '') config.folder = parsed.folder.trim()
         if (Array.isArray(parsed.selected)) config.selected = parsed.selected.filter((name) => typeof name === 'string')
+        if (Array.isArray(parsed.files)) config.files = parsed.files.filter((f) => typeof f === 'string' && f.trim() !== '').map((f) => f.trim())
       } catch (_) {
         // 配置损坏：使用默认值
       }
     }
+  }
+  // 配置必须在任何请求与首轮扫描之前读完：否则会拿默认 folder 与空选择去扫描并写盘，
+  // 覆盖用户真实的 ~/.dsh/skill-manager.json（启动瞬间到达的请求就是这条路径）
+  let configReady = null
+  function ensureConfig() {
+    if (configReady === null) configReady = loadConfig()
+    return configReady
   }
   async function persistConfig() {
     try {
@@ -124,7 +133,10 @@ export function apply(ctx) {
     }
     return null
   }
-  function parseSkill(text, rel) {
+  function parseSkill(text, rel, fallbackName) {
+    // 带 BOM 的 UTF-8 文件（记事本"UTF-8 带 BOM"另存）首行不等于 '---'，
+    // 整段 frontmatter 会被忽略：名称退化成文件名、描述变成 '---'
+    if (typeof text === 'string' && text.charCodeAt(0) === 0xfeff) text = text.slice(1)
     const fm = parseFrontmatter(text)
     const fileName = rel.replace(/^.*[\\/]/, '')
     const stem = fileName.replace(/\.md$/i, '')
@@ -138,7 +150,7 @@ export function apply(ctx) {
       if (typeof fm.data['whenToUse'] === 'string' && fm.data['whenToUse'].trim() !== '') whenToUse = fm.data['whenToUse'].trim()
       if (fm.data.metadata !== null && typeof fm.data.metadata === 'object' && !Array.isArray(fm.data.metadata)) metadata = fm.data.metadata
     }
-    if (name === null) name = stem
+    if (name === null) name = fallbackName !== undefined ? fallbackName : stem
     let finalName = kebab(name)
     if (finalName === '') finalName = 'skill-' + hashText(rel)
     if (finalName.length > 64) finalName = finalName.slice(0, 64).replace(/-+$/, '')
@@ -151,7 +163,10 @@ export function apply(ctx) {
   }
 
   // ---------- 递归扫描 ----------
-  async function walk(dir, rel, found, errors, depth, budget) {
+  // 目录型（复合）技能：非根目录内存在 SKILL.md（不区分大小写）时，
+  // 整个目录视为一个技能（frontmatter 名称优先，否则用目录名），
+  // 目录内其余 .md/子目录都是附属资源，不再注册为独立技能。
+  async function walk(dir, rel, found, errors, depth, budget, isRoot) {
     if (depth > 24 || budget.count >= 4000) return
     let entries
     try {
@@ -160,13 +175,30 @@ export function apply(ctx) {
       errors.push(`listDir failed ${rel}: ${String(error)}`)
       return
     }
+    if (isRoot !== true) {
+      const skillMd = entries.find((e) => e.isFile() && /^skill\.md$/i.test(e.name))
+      if (skillMd !== undefined) {
+        const full = join(dir, skillMd.name)
+        let text
+        try {
+          text = await readFile(full, 'utf8')
+        } catch (error) {
+          errors.push(`read failed ${rel}/${skillMd.name}: ${String(error)}`)
+          return
+        }
+        const dirName = rel.split('/').pop()
+        const parsed = parseSkill(text, rel + '/' + skillMd.name, dirName)
+        found.push({ name: parsed.name, description: parsed.description, whenToUse: parsed.whenToUse, rel: rel + '/' + skillMd.name, path: full, metadata: parsed.metadata, base: dir })
+        return
+      }
+    }
     for (const entry of entries) {
       if (budget.count >= 4000) break
       budget.count++
       const childRel = rel === '' ? entry.name : rel + '/' + entry.name
       const full = join(dir, entry.name)
       if (entry.isDirectory()) {
-        await walk(full, childRel, found, errors, depth + 1, budget)
+        await walk(full, childRel, found, errors, depth + 1, budget, false)
       } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
         let text
         try {
@@ -176,7 +208,7 @@ export function apply(ctx) {
           continue
         }
         const parsed = parseSkill(text, childRel)
-        found.push({ name: parsed.name, description: parsed.description, whenToUse: parsed.whenToUse, rel: childRel, path: full, metadata: parsed.metadata })
+        found.push({ name: parsed.name, description: parsed.description, whenToUse: parsed.whenToUse, rel: childRel, path: full, metadata: parsed.metadata, base: dir })
       }
     }
   }
@@ -207,6 +239,20 @@ export function apply(ctx) {
     const errors = []
     const found = []
     try {
+      // 显式指定的单个技能文件优先加载（与文件夹技能重名时以文件为准）
+      for (const file of config.files) {
+        if (typeof file !== 'string' || file.trim() === '') continue
+        const full = resolve(file.trim())
+        let text
+        try {
+          text = await readFile(full, 'utf8')
+        } catch (error) {
+          errors.push(`file load failed ${file}: ${String(error)}`)
+          continue
+        }
+        const parsed = parseSkill(text, basename(full))
+        found.push({ name: parsed.name, description: parsed.description, whenToUse: parsed.whenToUse, rel: basename(full), path: full, metadata: parsed.metadata, base: dirname(full), origin: 'file' })
+      }
       const root = resolve(config.folder)
       let info
       try {
@@ -222,7 +268,7 @@ export function apply(ctx) {
         errors.push(`not a directory: ${config.folder}`)
       } else {
         state.folderExists = true
-        await walk(root, '', found, errors, 0, { count: 0 })
+        await walk(root, '', found, errors, 0, { count: 0 }, true)
       }
     } catch (error) {
       errors.push(String(error))
@@ -236,7 +282,9 @@ export function apply(ctx) {
       out.push(s)
     }
     out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    config.selected = config.selected.filter((name) => seen[name] === true)
+    // 只在扫描健康（文件夹存在且无读错误）时裁剪勾选：一次临时性失败（盘未挂载、权限抖动）
+    // 若也裁剪，用户的整份勾选会被静默清空，并在下一次 persist 时永久写盘丢掉
+    if (state.folderExists === true && errors.length === 0) config.selected = config.selected.filter((name) => seen[name] === true)
     state.skills = out
     state.scanError = errors.join('; ')
     state.scanned = true
@@ -248,8 +296,18 @@ export function apply(ctx) {
   }
 
   function scheduleScan() {
-    if (scanPromise !== null) return scanPromise
-    const promise = scanNow().catch((error) => {
+    // 扫描进行中又收到请求（set-folder/set-files/reload）时不能直接复用旧扫描，
+    // 否则新配置要等用户手动「重新扫描」才生效：置脏标记，本轮结束后按最新配置补扫一次
+    if (scanPromise !== null) {
+      scanDirty = true
+      return scanPromise
+    }
+    const promise = (async () => {
+      do {
+        scanDirty = false
+        await scanNow()
+      } while (scanDirty === true)
+    })().catch((error) => {
       state.scanError = String(error)
       state.scanning = false
       ctx.logger.error(`[${NAME}] scan failed: ${String(error)}`)
@@ -273,7 +331,8 @@ export function apply(ctx) {
         for (const name of config.selected) selectedSet[name] = true
         const out = []
         for (const s of state.skills) {
-          if (signal !== undefined && signal.aborted) break
+          // 取消中的发现必须按契约标记为不完整：返回普通数组会被注册表当成完整目录缓存
+          if (signal !== undefined && signal.aborted) return { candidates: out, complete: false }
           if (selectedSet[s.name] !== true) continue
           const candidate = {
             name: s.name,
@@ -282,8 +341,8 @@ export function apply(ctx) {
             source: 'custom',
             provider: 'skill-manager',
             rank: 350,
-            locator: { path: s.path, rel: s.rel },
-            resourceBase: { kind: 'directory', path: config.folder },
+            locator: { path: s.path, rel: s.rel, base: s.base },
+            resourceBase: { kind: 'directory', path: s.base !== undefined ? s.base : resolve(config.folder) },
             path: s.path,
           }
           if (s.whenToUse !== undefined) candidate.whenToUse = s.whenToUse
@@ -312,7 +371,7 @@ export function apply(ctx) {
           invocation: { modelInvocable: true, userInvocable: true },
           source: 'custom',
           provider: 'skill-manager',
-          resourceBase: { kind: 'directory', path: config.folder },
+          resourceBase: { kind: 'directory', path: loc !== null && loc !== undefined && typeof loc.base === 'string' ? loc.base : resolve(config.folder) },
           path,
           content: parsed.content,
         }
@@ -335,6 +394,7 @@ export function apply(ctx) {
         whenToUse: s.whenToUse === undefined ? null : s.whenToUse,
         rel: s.rel,
         path: s.path,
+        origin: s.origin === undefined ? null : s.origin,
         selected: set[s.name] === true,
       })
     }
@@ -347,6 +407,7 @@ export function apply(ctx) {
       scanError: state.scanError,
       skills: skillRows,
       selected: config.selected.slice(),
+      files: config.files.slice(),
       otherSkills: state.otherSkills.slice(),
     }
   }
@@ -364,6 +425,12 @@ export function apply(ctx) {
   const readJsonBody = (req) => new Promise((resolveBody) => {
     const chunks = []
     let size = 0
+    let settled = false
+    const finish = (value) => {
+      if (settled === true) return
+      settled = true
+      resolveBody(value)
+    }
     req.on('data', (chunk) => {
       size += chunk.length
       if (size <= 1024 * 1024) chunks.push(chunk)
@@ -371,12 +438,14 @@ export function apply(ctx) {
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8')
       try {
-        resolveBody(raw === '' ? {} : JSON.parse(raw))
+        finish(raw === '' ? {} : JSON.parse(raw))
       } catch (_) {
-        resolveBody({})
+        finish({})
       }
     })
-    req.on('error', () => resolveBody({}))
+    req.on('error', () => finish({}))
+    // 客户端中途断开时不会触发 end：不兜底会让路由处理器永远挂起（闭包与连接一起泄漏）
+    req.on('close', () => finish({}))
   })
 
   ctx.effect(() => webServer.register({
@@ -384,8 +453,19 @@ export function apply(ctx) {
     path: '/skill-manager',
     handler: async (req, res) => {
       try {
+        await ensureConfig()
         const pathname = new URL(req.url, 'http://localhost').pathname.replace(/\/+$/, '')
         if (req.method === 'GET' && pathname === '/skill-manager/state') {
+          return sendJson(res, 200, await buildView())
+        }
+        if (req.method === 'POST' && pathname === '/skill-manager/set-files') {
+          const body = await readJsonBody(req)
+          const files = Array.isArray(body.files) ? body.files.filter((f) => typeof f === 'string' && f.trim() !== '').map((f) => f.trim()) : []
+          const unique = []
+          for (const f of files) if (!unique.includes(f)) unique.push(f)
+          config.files = unique
+          await persistConfig()
+          await scheduleScan()
           return sendJson(res, 200, await buildView())
         }
         if (req.method === 'POST' && pathname === '/skill-manager/set-folder') {
@@ -400,6 +480,8 @@ export function apply(ctx) {
         }
         if (req.method === 'POST' && pathname === '/skill-manager/set-selected') {
           const body = await readJsonBody(req)
+          // 首轮扫描未落地时 state.skills 为空，直接按已知名称裁剪会把整份勾选清空并写盘
+          if (state.scanned !== true) await scheduleScan()
           const names = Array.isArray(body.names) ? body.names.filter((name) => typeof name === 'string') : []
           const known = Object.create(null)
           for (const s of state.skills) known[s.name] = true
@@ -428,7 +510,7 @@ export function apply(ctx) {
 
   // ---------- 启动 ----------
   void (async () => {
-    await loadConfig()
+    await ensureConfig()
     await scheduleScan()
   })()
 }
