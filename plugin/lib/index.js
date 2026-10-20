@@ -97,6 +97,100 @@ export function apply(ctx) {
     const match = /^\s*([^\n\r]*)/.exec(text === undefined || text === null ? '' : String(text))
     return match === null ? '' : match[1].trim()
   }
+  // 行内值：成对引号去壳、布尔、整数；与块标量无关的取值路径保持原样
+  function inlineValue(text) {
+    const value = String(text).trim()
+    const first = value.charAt(0)
+    const last = value.charAt(value.length - 1)
+    if ((first === '"' && last === '"' && value.length >= 2) || (first === "'" && last === "'" && value.length >= 2)) return value.slice(1, -1)
+    if (value === 'true' || value === 'false') return value === 'true'
+    if (/^-?\d+$/.test(value)) return Number(value)
+    return value
+  }
+  // 收集 start 之后的缩进块：空行算块内容，遇到取消缩进的行即结束（结束分隔线不在 raw 里）
+  // 块缩进由第一个非空内容行决定；紧跟其后的行若不缩进，块就是空的（不吞掉下一个键）
+  function readIndentedBlock(lines, start) {
+    const rows = []
+    let indent = -1
+    let cursor = start
+    while (cursor < lines.length) {
+      const line = lines[cursor].replace(/\r$/, '')
+      if (/^\s*$/.test(line)) {
+        rows.push('')
+        cursor++
+        continue
+      }
+      const lead = /^[ \t]*/.exec(line)[0].length
+      if (indent < 0) {
+        if (lead === 0) break
+        indent = lead
+      }
+      if (lead < indent) break
+      rows.push(line.slice(indent))
+      cursor++
+    }
+    return { rows, next: cursor }
+  }
+  // 折叠（>）：内容行之间的单个换行变空格，空行变一个换行（段落分隔）
+  function foldRows(rows) {
+    let text = ''
+    let pending = 0
+    let started = false
+    for (const row of rows) {
+      if (row === '') {
+        pending++
+        continue
+      }
+      if (started === false) {
+        text += '\n'.repeat(pending)
+        started = true
+      } else {
+        text += pending === 0 ? ' ' : '\n'.repeat(pending)
+      }
+      pending = 0
+      text += row
+    }
+    return text + '\n'.repeat(pending)
+  }
+  // chomping：'-' 去掉末尾换行，'+' 全部保留，缺省（clip）保留一个
+  function chompText(text, marker) {
+    const kept = text.replace(/[\r\n]+$/, '')
+    if (marker === '-') return kept
+    if (marker === '+') return text
+    return kept === '' ? '' : kept + '\n'
+  }
+  // 块标量取值：先按折叠/保留拼行并 chomping；选择器与模型目录只显示一行，
+  // 所以末尾换行一律去掉，内部换行原样保留
+  function blockValue(rows, style, marker) {
+    return chompText(style === '|' ? rows.join('\n') : foldRows(rows), marker).trim()
+  }
+  // 缩进块全是 "键: 值" 行时按嵌套映射读（metadata:）；任一行不是映射行就返回 null，
+  // 由调用方当多行纯量处理（description: 后面直接跟缩进文本）
+  function readNestedMapping(rows) {
+    const entries = []
+    for (const row of rows) {
+      if (row === '') continue
+      const text = row.replace(/^[ \t]+/, '')
+      const match = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(text)
+      if (match === null) return null
+      entries.push({ indent: row.length - text.length, key: match[1], value: match[2].trim() })
+    }
+    if (entries.length === 0) return null
+    const root = {}
+    const stack = [{ indent: -1, container: root }]
+    for (const entry of entries) {
+      while (stack.length > 1 && entry.indent <= stack[stack.length - 1].indent) stack.pop()
+      const parent = stack[stack.length - 1].container
+      if (entry.value === '') {
+        const child = {}
+        parent[entry.key] = child
+        stack.push({ indent: entry.indent, container: child })
+      } else {
+        parent[entry.key] = inlineValue(entry.value)
+      }
+    }
+    return root
+  }
   function parseFrontmatterFields(raw) {
     const data = Object.create(null)
     const lines = raw.split('\n')
@@ -105,13 +199,28 @@ export function apply(ctx) {
       const match = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line)
       if (match === null) continue
       const key = match[1]
-      let value = match[2].trim()
-      const first = value.charAt(0)
-      const last = value.charAt(value.length - 1)
-      if ((first === '"' && last === '"' && value.length >= 2) || (first === "'" && last === "'" && value.length >= 2)) value = value.slice(1, -1)
-      else if (value === 'true' || value === 'false') value = value === 'true'
-      else if (/^-?\d+$/.test(value)) value = Number(value)
-      data[key] = value
+      const inline = match[2].trim()
+      // 块标量指示符：> | >- >+ |- |+
+      const indicator = /^([>|])([+-]?)$/.exec(inline)
+      if (indicator !== null) {
+        const block = readIndentedBlock(lines, i + 1)
+        data[key] = blockValue(block.rows, indicator[1], indicator[2])
+        i = block.next - 1
+        continue
+      }
+      if (inline !== '') {
+        data[key] = inlineValue(inline)
+        continue
+      }
+      // 值整个缺席：随后的缩进块可能是嵌套映射（metadata:），也可能是多行纯量（description:）
+      const block = readIndentedBlock(lines, i + 1)
+      if (block.rows.length === 0) {
+        data[key] = ''
+        continue
+      }
+      const mapping = readNestedMapping(block.rows)
+      data[key] = mapping === null ? blockValue(block.rows, '>', '') : mapping
+      i = block.next - 1
     }
     return data
   }

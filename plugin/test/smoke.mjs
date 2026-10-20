@@ -372,7 +372,57 @@ async function main() {
     check('两次并发 set-folder 至少各扫一次', after - before >= 2, '扫描次数 ' + (after - before))
     checkEqual('后到请求的文件夹生效', [viewB.folder, viewB.skills.length], [bigFolder, 60])
 
-    // ---------- 12. client.js 只做语法校验（不执行） ----------
+    // ---------- 12. YAML 块标量（> | >- >+ |- |+）与嵌套映射边界 ----------
+    const fmFolder = join(tmpBase, 'frontmatter')
+    await writeFiles(fmFolder, {
+      'folded.md': '---\nname: Folded Block\ndescription: >-\n  first folded line\n  second folded line\n---\nFolded body.\n',
+      'literal.md': '---\nname: Literal Block\ndescription: |\n  first literal line\n  second literal line\n---\nLiteral body.\n',
+      'clip-folded.md': '---\nname: Clip Folded\ndescription: >\n  clip line one\n  clip line two\n---\nClip body.\n',
+      'keep-literal.md': '---\nname: Keep Literal\ndescription: |+\n  keep line one\n  keep line two\n\n---\nKeep body.\n',
+      'strip-literal.md': '---\nname: Strip Literal\ndescription: |-\n  strip line one\n  strip line two\n---\nStrip body.\n',
+      'ends-at-fence.md': '---\nname: Ends At Fence\ndescription: >-\n  first of two\n  last line right before the fence\n---\nFence body.\n',
+      'meta-boundary.md': '---\nname: Meta Boundary\ndescription: >-\n  description stays put\n  no mapping here\nmetadata:\n  author: Someone Else\n  tags: plain\n---\nMeta body.\n',
+      'inline-quoted.md': '---\nname: Inline Quoted\ndescription: "quoted inline value"\n---\nQuoted body.\n',
+      'inline-bool.md': '---\nname: Inline Bool\ndescription: 布尔值照旧按布尔解析\nwhenToUse: true\n---\nBool body.\n',
+      'inline-int.md': '---\nname: 42\ndescription: 整数照旧按数字解析，name 退回文件名\n---\nInt body.\n',
+      'block-name.md': '---\nname: >-\n  Block Scalar\n  Name Here\ndescription: name 写成块标量\n---\nName body.\n',
+      'block-whentouse.md': '---\nname: Block When To Use\ndescription: whenToUse 写成块标量\nwhenToUse: |\n  first usage line\n  second usage line\n---\nUsage body.\n',
+      'absent-value.md': '---\nname: Absent Value\ndescription:\n  value absent but indented\n  second absent line\n---\nAbsent body.\n',
+      'crlf.md': '---\r\nname: Crlf Block\r\ndescription: >-\r\n  crlf line one\r\n  crlf line two\r\n---\r\nCrlf body.\r\n',
+      'realistic/SKILL.md': '---\nname: Realistic Skill\ndescription: >-\n  Use when the user wants to build a figure.\n  Second line here.\nmetadata:\n  author: Yuan1z skill\n  hermes:\n    tags: [research, literature]\n---\n# Body\n',
+    })
+    const fmView = await callRoute(first.routes, 'POST', '/skill-manager/set-folder', { path: fmFolder })
+    checkEqual('块标量文件夹扫描无错误', [fmView.json.scanned, fmView.json.scanError], [true, ''])
+    const fm = {}
+    for (const skill of fmView.json.skills) fm[skill.name] = skill
+    const fmDesc = (name) => (fm[name] === undefined ? null : fm[name].description)
+    checkEqual('description: >- 两条续行折叠成一行且不带尾换行', fmDesc('folded-block'), 'first folded line second folded line')
+    checkEqual('description: | 保留内部换行', fmDesc('literal-block'), 'first literal line\nsecond literal line')
+    checkEqual('description: > 按 clip 折叠成一行', fmDesc('clip-folded'), 'clip line one clip line two')
+    checkEqual('description: |+ 去掉末尾换行', fmDesc('keep-literal'), 'keep line one\nkeep line two')
+    checkEqual('description: |- 去掉末尾换行', fmDesc('strip-literal'), 'strip line one\nstrip line two')
+    checkEqual('紧贴结束分隔线的最后一行不丢', fmDesc('ends-at-fence'), 'first of two last line right before the fence')
+    checkEqual('description 之后的 metadata 映射没有被吞进描述', fmDesc('meta-boundary'), 'description stays put no mapping here')
+    check('metadata 的键没有混进 description', fmDesc('meta-boundary') !== null && fmDesc('meta-boundary').indexOf('author') < 0 && fmDesc('meta-boundary').indexOf('Someone') < 0, String(fmDesc('meta-boundary')))
+    checkEqual('内联引号字符串照旧去引号', fmDesc('inline-quoted'), 'quoted inline value')
+    checkEqual('内联布尔照旧按布尔解析', fm['inline-bool'] === undefined ? 'missing' : fm['inline-bool'].whenToUse, null)
+    check('内联整数照旧按数字解析（name 退回文件名）', fm['inline-int'] !== undefined && fm['42'] === undefined, Object.keys(fm).join(','))
+    checkEqual('name 写成块标量后仍走 kebab 清洗', Object.keys(fm).filter((name) => name.indexOf('block-scalar') === 0), ['block-scalar-name-here'])
+    checkEqual('whenToUse 写成块标量', fm['block-when-to-use'] === undefined ? null : fm['block-when-to-use'].whenToUse, 'first usage line\nsecond usage line')
+    checkEqual('值整个缺席时也吃掉缩进块', fmDesc('absent-value'), 'value absent but indented second absent line')
+    checkEqual('CRLF 文件的块标量同样折叠', fmDesc('crlf-block'), 'crlf line one crlf line two')
+
+    // 真实 SKILL.md 形状：description: >- 下面紧跟 metadata: 映射
+    const realisticSelected = await callRoute(first.routes, 'POST', '/skill-manager/set-selected', { names: ['realistic-skill'] })
+    checkEqual('真实 SKILL.md 形状：只勾选它', realisticSelected.json.selected, ['realistic-skill'])
+    const realisticCandidate = (await first.skillsProbe.provider.list({}))[0]
+    checkEqual('块标量不影响候选技能形状', realisticCandidate === undefined ? null : Object.keys(realisticCandidate).sort(), ['description', 'invocation', 'locator', 'name', 'path', 'provider', 'rank', 'resourceBase', 'source'])
+    const realisticDefinition = realisticCandidate === undefined ? undefined : await first.skillsProbe.provider.get(realisticCandidate, {})
+    checkEqual('真实 SKILL.md 的 description 折叠为一行', realisticDefinition === undefined ? null : realisticDefinition.description, 'Use when the user wants to build a figure. Second line here.')
+    checkEqual('description 之后的 metadata 映射独立解析', realisticDefinition === undefined ? null : realisticDefinition.metadata, { author: 'Yuan1z skill', hermes: { tags: '[research, literature]' } })
+    check('description 里没有 metadata 的键', realisticDefinition !== undefined && String(realisticDefinition.description).indexOf('author') < 0 && String(realisticDefinition.description).indexOf('tags') < 0, realisticDefinition === undefined ? 'undefined' : String(realisticDefinition.description))
+
+    // ---------- 13. client.js 只做语法校验（不执行） ----------
     const clientCopy = join(tmpBase, 'client-copy.mjs')
     await copyFile(libClient, clientCopy)
     const clientCheck = runNodeCheck(clientCopy)

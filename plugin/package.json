@@ -1,6 +1,6 @@
 {
   "name": "@zhangchi835/skill-manager",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "DeepSeek Harness (DSH) 技能管理插件：从任意文件夹无命名规则递归加载技能（含 SKILL.md 目录型技能、任意位置的单个技能文件），在输入框「模式」选择器旁提供勾选即启用的会话技能选择器，并附带只做配置与展示的「技能管理」设置页。",
   "type": "module",
   "main": "lib/index.js",
